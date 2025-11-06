@@ -1,0 +1,178 @@
+#include "stm32f10x.h"
+#include "lcd.h"
+
+// Pin definitions
+#define TRIG_PIN    11
+#define ECHO_PIN    12
+#define BUZZER_PIN  10
+#define MOTOR_A     0
+#define MOTOR_B     1
+#define RIGHT_IR    11
+#define LEFT_IR     9
+
+volatile uint32_t seconds = 0;
+volatile uint8_t timer_running = 1;
+volatile uint32_t last_tick = 0;
+
+void delay_us(uint32_t us) {
+    SysTick->LOAD = us * (SystemCoreClock / 1000000) - 1;
+    SysTick->VAL = 0;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk | SysTick_CTRL_ENABLE_Msk;
+    while (!(SysTick->CTRL & SysTick_CTRL_COUNTFLAG_Msk));
+    SysTick->CTRL = 0;
+}
+
+// --- I2C/LCD functions to be implemented as needed ---
+void lcd_init(void);
+void lcd_clear(void);
+void lcd_send_string(const char* str);
+void lcd_put_cur(uint8_t row, uint8_t col);
+
+// GPIO initialization
+void GPIO_Init_all(void) {
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_IOPBEN | RCC_APB2ENR_IOPCEN;
+    // TRIG - PA11: Push-pull output
+    GPIOA->CRH &= ~(0xF << 12);
+    GPIOA->CRH |= (0x3 << 12);
+    // ECHO - PA12: Floating input
+    GPIOA->CRH &= ~(0xF << 16);
+    GPIOA->CRH |= (0x4 << 16);
+    // BUZZER - PB10: PP output
+    GPIOB->CRH &= ~(0xF << 8);
+    GPIOB->CRH |= (0x3 << 8);
+    // MOTOR - PB0, PB1: PP output
+    GPIOB->CRL &= ~(0xFF << 0);
+    GPIOB->CRL |= (0x33 << 0);
+    // Right IR - PB11: Input pull-down
+    GPIOB->CRH &= ~(0xF << 12);
+    GPIOB->CRH |= (0x8 << 12);
+    // Left IR - PA9: Input pull-down
+    GPIOA->CRH &= ~(0xF << 4);
+    GPIOA->CRH |= (0x8 << 4);
+    // PC13 (Onboard LED): PP output
+    GPIOC->CRH &= ~(0xF << 20);
+    GPIOC->CRH |= (0x3 << 20);
+}
+
+// TIM3 PWM: CH1 - PB4, CH2 - PB5 (need to set AF mode if required)
+void TIM3_PWM_Init(void) {
+    RCC->APB1ENR |= RCC_APB1ENR_TIM3EN;
+    TIM3->PSC = 71;                 // 1MHz clock (72MHz/72)
+    TIM3->ARR = 999;                // 1kHz PWM
+    TIM3->CCMR1 = (6 << 4) | (6 << 12); // PWM1 for CH1 and CH2
+    TIM3->CCER = (1 << 0) | (1 << 4);   // Enable CH1 and CH2
+    TIM3->CCR1 = 0;                 // Initial duty
+    TIM3->CCR2 = 0;
+    TIM3->CR1 = TIM_CR1_CEN;
+}
+
+// Simple systick timebase for HAL_GetTick replacement
+volatile uint32_t sys_tick = 0;
+void SysTick_Handler(void) { sys_tick++; }
+uint32_t HAL_GetTick(void) { return sys_tick; }
+
+// DWT for microseconds (optional, not always available; use Systick for simplicity)
+// Main ultrasonic measurement function
+uint32_t Read_Ultrasonic(void) {
+    // Pull TRIG low
+    GPIOA->BSRR = (1 << (TRIG_PIN + 16));
+    delay_us(2);
+    GPIOA->BSRR = (1 << TRIG_PIN); // TRIG high
+    delay_us(10);
+    GPIOA->BSRR = (1 << (TRIG_PIN + 16)); // TRIG low
+
+    // Wait for ECHO high
+    uint32_t timeout = 0;
+    while (!(GPIOA->IDR & (1 << ECHO_PIN))) {
+        if (++timeout > 300000) return 0;
+    }
+    uint32_t t1 = HAL_GetTick();
+    while (GPIOA->IDR & (1 << ECHO_PIN)) {
+        if (++timeout > 300000) break;
+    }
+    uint32_t t2 = HAL_GetTick();
+
+    uint32_t delta_us = (t2 - t1) * 1000;
+    // Calculate distance in cm
+    uint32_t distance = (delta_us * 34) / 2000;
+    return distance;
+}
+
+int main(void) {
+    // Enable HSI, switch to HSI as SYSCLK 72MHz (default boot)
+    RCC->CR |= RCC_CR_HSION;
+    while (!(RCC->CR & RCC_CR_HSIRDY));
+    // Systick 1ms interrupt for HAL_GetTick, etc.
+    SysTick_Config(SystemCoreClock / 1000);
+
+    GPIO_Init_all();
+    TIM3_PWM_Init();
+
+    // LCD init
+    lcd_init();
+    lcd_clear();
+    lcd_send_string("System Ready...");
+    delay_us(1000000);
+    lcd_clear();
+
+    uint32_t distance = 0;
+
+    while (1) {
+        GPIOC->ODR ^= (1 << 13); // Blink LED
+
+        distance = Read_Ultrasonic();
+
+        // Motor control logic
+        if (distance > 0 && distance <= 15) {
+            // Motor stop, buzzer on
+            GPIOB->BRR = (1 << MOTOR_A) | (1 << MOTOR_B);
+            TIM3->CCR1 = 0;
+            TIM3->CCR2 = 0;
+            GPIOB->BSRR = (1 << BUZZER_PIN);
+        } else {
+            GPIOB->BRR = (1 << BUZZER_PIN); // Buzzer off
+            uint8_t rightIR = GPIOB->IDR & (1 << RIGHT_IR);
+            uint8_t leftIR  = GPIOA->IDR & (1 << LEFT_IR);
+
+            if (rightIR && leftIR) timer_running = 0;
+            else timer_running = 1;
+
+            if (rightIR && leftIR) {
+                // Motors stop
+                GPIOB->BRR = (1 << MOTOR_A) | (1 << MOTOR_B);
+                TIM3->CCR1 = 0;
+                TIM3->CCR2 = 0;
+            } else if (!rightIR && !leftIR) {
+                GPIOB->BSRR = (1 << MOTOR_A) | (1 << MOTOR_B);
+                TIM3->CCR1 = 400;
+                TIM3->CCR2 = 400;
+            } else if (!rightIR && leftIR) {
+                GPIOB->BSRR = (1 << MOTOR_A) | (1 << MOTOR_B);
+                TIM3->CCR1 = 0;
+                TIM3->CCR2 = 400;
+            } else if (rightIR && !leftIR) {
+                GPIOB->BSRR = (1 << MOTOR_A) | (1 << MOTOR_B);
+                TIM3->CCR1 = 400;
+                TIM3->CCR2 = 0;
+            }
+        }
+
+        // Timer counting
+        if (timer_running) {
+            if (HAL_GetTick() - last_tick >= 1000) {
+                seconds++;
+                last_tick = HAL_GetTick();
+            }
+        }
+
+        // LCD Display
+        char line1[16];
+        snprintf(line1, sizeof(line1), "Timer: %lus", seconds);
+
+        lcd_clear();
+        lcd_put_cur(0, 0);
+        lcd_send_string(line1);
+
+        delay_us(10000); // Small delay to reduce LCD flicker, adjust as needed
+    }
+}

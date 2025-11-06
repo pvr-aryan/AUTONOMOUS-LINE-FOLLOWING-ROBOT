@@ -1,0 +1,173 @@
+#include "main.h"
+#include "lcd.h"
+
+/* Private variables ---------------------------------------------------------*/
+I2C_HandleTypeDef hi2c1;
+TIM_HandleTypeDef htim3;
+
+/* Timer variables */
+uint32_t seconds = 0;
+uint8_t timer_running = 1;// Start immediately
+uint32_t last_tick = 0;
+
+/* Function Prototypes */
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_TIM3_Init(void);
+static void MX_I2C1_Init(void);
+
+uint32_t Read_Ultrasonic(void);
+
+/* Pin definitions */
+#define TRIG_PIN   GPIO_PIN_11
+#define TRIG_PORT  GPIOA
+#define ECHO_PIN   GPIO_PIN_12
+#define ECHO_PORT  GPIOA
+#define BUZZER_PIN GPIO_PIN_10
+#define BUZZER_PORT GPIOB
+
+/* ================= Ultrasonic Sensor Function ================= */
+uint32_t Read_Ultrasonic(void)
+{
+    uint32_t local_time = 0;
+    uint32_t distance = 0;
+
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_RESET);
+    HAL_Delay(1);
+
+    HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_SET);
+    uint32_t start = DWT->CYCCNT;
+    while ((DWT->CYCCNT - start) < (SystemCoreClock / 100000));
+    HAL_GPIO_WritePin(TRIG_PORT, TRIG_PIN, GPIO_PIN_RESET);
+
+    uint32_t timeout = DWT->CYCCNT;
+    while (!HAL_GPIO_ReadPin(ECHO_PORT, ECHO_PIN))
+    {
+        if ((DWT->CYCCNT - timeout) > (SystemCoreClock / 10))
+            return 0;
+    }
+
+    uint32_t start_time = DWT->CYCCNT;
+    while (HAL_GPIO_ReadPin(ECHO_PORT, ECHO_PIN))
+    {
+        if ((DWT->CYCCNT - start_time) > (SystemCoreClock / 5))
+            break;
+    }
+    local_time = DWT->CYCCNT - start_time;
+
+    float time_us = (float)local_time / (SystemCoreClock / 1000000);
+    distance = (uint32_t)(time_us * 0.0343 / 2);
+
+    return distance;
+}
+
+/* ================= MAIN ================= */
+int main(void)
+{
+    HAL_Init();
+    SystemClock_Config();
+    MX_GPIO_Init();
+    MX_TIM3_Init();
+    MX_I2C1_Init();
+
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+    HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+    HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);
+
+    lcd_init();
+    lcd_clear();
+    lcd_send_string("System Ready...");
+    HAL_Delay(1000);
+    lcd_clear();
+
+    uint32_t distance = 0;
+
+    while (1)
+    {
+        HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
+
+        distance = Read_Ultrasonic();
+
+        // === Motor control based on ultrasonic ===
+        if (distance > 0 && distance <= 15)
+        {
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);
+            HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
+            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
+            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
+            HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_SET); // Buzzer ON
+        }
+        else
+        {
+        	// No obstacle → buzzer OFF
+        	            HAL_GPIO_WritePin(BUZZER_PORT, BUZZER_PIN, GPIO_PIN_RESET);
+            GPIO_PinState rightIR = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_11);
+            GPIO_PinState leftIR  = HAL_GPIO_ReadPin(GPIOA, GPIO_PIN_9);
+
+            if (rightIR == GPIO_PIN_SET && leftIR == GPIO_PIN_SET)
+                    {
+                        timer_running = 0;
+                    }
+                    else
+                    {
+                        timer_running = 1;
+                    }
+
+            // === Motor Behavior ===
+            if (rightIR == GPIO_PIN_SET && leftIR == GPIO_PIN_SET)
+            {
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_RESET);
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
+            }
+            else if (rightIR == GPIO_PIN_RESET && leftIR == GPIO_PIN_RESET)
+            {
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 400);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 400);
+            }
+            else if (rightIR == GPIO_PIN_RESET && leftIR == GPIO_PIN_SET)
+            {
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 400);
+            }
+            else if (rightIR == GPIO_PIN_SET && leftIR == GPIO_PIN_RESET)
+            {
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_SET);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 400);
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0);
+            }
+            HAL_Delay(1);
+        }
+
+        // === Timer Counting ===
+                if (timer_running)
+                {
+                    if (HAL_GetTick() - last_tick >= 1000)
+                    {
+                        seconds++;
+                        last_tick = HAL_GetTick();
+                    }
+                }
+
+                // === LCD Display (Timer Only) ===
+                char line1[16];
+                snprintf(line1, sizeof(line1), "Timer: %lus", seconds);
+
+                lcd_clear();
+                lcd_put_cur(0, 0);
+                lcd_send_string(line1);
+
+                HAL_Delay(1);
+    }
+}
